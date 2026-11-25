@@ -763,8 +763,14 @@
             <option value="Principiante">Más fáciles</option>
             <option value="Intermedio" selected>Normal</option>
             <option value="Avanzado">Más difíciles</option>
+            <option value="Maximo">Los más difíciles posibles</option>
           </select>
-          <div style="font-size:0.7rem;color:var(--muted);margin-top:0.3rem">Esto es relativo a tu propio nivel en Lichess.</div>
+          <div style="font-size:0.7rem;color:var(--muted);margin-top:0.3rem">Esto es relativo a tu propio nivel de puzzles en Lichess: si tenés un rating bajo allá, los "difíciles" no van a serlo tanto. Para ejercicios de nivel Difícil elegí "Los más difíciles posibles" y poné un rating mínimo abajo.</div>
+        </div>
+        <div class="form-row">
+          <label>Rating mínimo (opcional)</label>
+          <input type="number" id="lichess-import-minrating" placeholder="Ej: 2300" min="0" max="3500" style="width:100%">
+          <div style="font-size:0.7rem;color:var(--muted);margin-top:0.3rem">Salta los puzzles con menos rating que este. Con "Los más difíciles posibles" y 2300 casi todos los que entren serán realmente difíciles (puede importar menos de los que pediste).</div>
         </div>
         <div class="form-row">
           <label>Grupo donde ubicarlos</label>
@@ -848,10 +854,13 @@
         <button class="btn" style="width:auto;background:var(--surface2);border:1px solid var(--border);color:var(--cream);font-size:0.8rem;padding:0.5rem 0.9rem;margin:0" id="verify-mates-btn" onclick="verifyMateExercises()">🔍 Verificar ejercicios de mate</button>
         <button class="btn" style="width:auto;background:var(--surface2);border:1px solid var(--border);color:var(--cream);font-size:0.8rem;padding:0.5rem 0.9rem;margin:0" id="find-dup-btn" onclick="findDuplicateExercises()">🔁 Buscar duplicados</button>
         <button class="btn" style="width:auto;background:var(--surface2);border:1px solid var(--border);color:var(--cream);font-size:0.8rem;padding:0.5rem 0.9rem;margin:0" id="find-short-btn" onclick="findShorterMates()">⚡ Buscar mates más cortos</button>
+        <button class="btn" style="width:auto;background:var(--surface2);border:1px solid var(--border);color:var(--cream);font-size:0.8rem;padding:0.5rem 0.9rem;margin:0" onclick="demoteEasyHardExercises()">⬇️ Sacar de Difícil los de poco rating</button>
+        <button class="btn" style="width:auto;background:var(--surface2);border:1px solid var(--border);color:var(--cream);font-size:0.8rem;padding:0.5rem 0.9rem;margin:0" id="verify-tactics-btn" onclick="verifyTacticExercises()">🎯 Verificar tácticas</button>
       </div>
       <div id="verify-mates-results" style="display:none;margin-bottom:1rem"></div>
       <div id="dup-exercises-results" style="display:none;margin-bottom:1rem"></div>
       <div id="short-mates-results" style="display:none;margin-bottom:1rem"></div>
+      <div id="tactics-results" style="display:none;margin-bottom:1rem"></div>
       <div id="admin-exercise-list"></div>
     </div>
   </div>
@@ -2185,9 +2194,14 @@ async function checkAutoSolve(from,to){
   if(!currentExercise||!currentUser)return;
 
   const moveMade = from+to;
+  // Si la jugada fue una coronación, hay que tener en cuenta a qué pieza se coronó
+  // (la solución guardada la trae, ej: "c7c8q").
+  const _lastMv = chessGame.history({verbose:true}).slice(-1)[0];
+  const promoMade = (_lastMv && _lastMv.promotion) ? _lastMv.promotion : '';
   const solutionMoves = (currentExercise.solution||'').toLowerCase().trim().split(/\s+/).filter(m=>m.length>=4);
   const idx = currentExercise._moveIndex||0;
   const expectedMove = solutionMoves[idx];
+  const moveMatches = !!expectedMove && expectedMove.slice(0,4)===moveMade && (expectedMove.length<=4 || expectedMove[4]===promoMade);
 
   // Si la jugada del alumno da jaque mate, se acepta como válida aunque no
   // coincida con la jugada exacta de la solución: puede haber más de una
@@ -2200,7 +2214,7 @@ async function checkAutoSolve(from,to){
   }
 
   // Verificar la jugada del alumno contra la jugada esperada de la secuencia
-  if(!expectedMove || moveMade !== expectedMove){
+  if(!moveMatches){
     showResultBanner('incorrect');
     if(duelMode){
       setTimeout(()=>{ chessGame.undo(); lastMove=null; selectedSquare=null; possibleMoves=[]; drawBoard(); }, 600);
@@ -3003,6 +3017,188 @@ async function deleteShortMateExercise(id){
   renderAdminExercises();
 }
 
+// Los ejercicios importados de Lichess guardan su rating en la descripción
+// ("Puzzle de Lichess. Rating: 1850."). Esta herramienta mueve de "Difícil" a
+// "Medio" los que tienen un rating menor al que elijas.
+async function demoteEasyHardExercises(){
+  const minStr = prompt('¿Con qué rating mínimo querés que un ejercicio siga siendo "Difícil"?\n\nLos Difíciles con menos rating que este pasarán a "Medio". (Sugerido: 2300)', '2300');
+  if(minStr===null) return;
+  const minR = parseInt(minStr);
+  if(!minR || minR<500){ alert('Poné un número, por ejemplo 2300.'); return; }
+  const exs = await dbGetAll('exercises','order=created_at.asc');
+  if(!Array.isArray(exs)){ alert('No se pudieron cargar los ejercicios.'); return; }
+  const toMove = exs.filter(ex=>{
+    if((ex.level||'')!=='Avanzado') return false;
+    const m = (ex.description||'').match(/Rating:\s*(\d+)/);
+    return m && parseInt(m[1]) < minR;
+  });
+  if(!toMove.length){ alert(`No hay ejercicios Difíciles con rating menor a ${minR} (solo se revisan los importados de Lichess).`); return; }
+  if(!confirm(`Hay ${toMove.length} ejercicios en "Difícil" con rating menor a ${minR}.\n\n¿Pasarlos a "Medio"?`)) return;
+  let ok=0, fail=0;
+  for(const ex of toMove){
+    const r = await dbUpdate('exercises', ex.id, {level:'Intermedio'});
+    if(r && r.__error) fail++; else ok++;
+  }
+  alert(`Listo: ${ok} ejercicio${ok!==1?'s':''} pasaron a "Medio"${fail?` (${fail} fallaron)`:''}.`);
+  try{ localStorage.removeItem('shahmat_ex_cache'); }catch(e){}
+  renderAdminExercises();
+}
+
+// ── Verificador de ejercicios de TÁCTICA (clavadas, horquillas, desviación, etc.) ──
+const _TV = {p:1,n:3,b:3,r:5,q:9,k:100};
+const _DIR_R = [[1,0],[-1,0],[0,1],[0,-1]];
+const _DIR_B = [[1,1],[1,-1],[-1,1],[-1,-1]];
+function _sliderDirs(t){ return t==='r' ? _DIR_R : t==='b' ? _DIR_B : (t==='q' ? _DIR_R.concat(_DIR_B) : []); }
+function _inb(r,c){ return r>=0 && r<8 && c>=0 && c<8; }
+function _sqRC(sq){ return [8-parseInt(sq[1]), sq.charCodeAt(0)-97]; }
+// Busca clavadas y enfiladas en una posición (board = chess.board())
+function _lineTactics(board){
+  let pin=false, skewer=false;
+  for(let r=0;r<8;r++) for(let c=0;c<8;c++){
+    const p = board[r][c];
+    if(!p) continue;
+    const dirs = _sliderDirs(p.type);
+    for(const d of dirs){
+      let rr=r+d[0], cc=c+d[1], first=null;
+      while(_inb(rr,cc)){ if(board[rr][cc]){ first=board[rr][cc]; break; } rr+=d[0]; cc+=d[1]; }
+      if(!first || first.color===p.color) continue;
+      let r2=rr+d[0], c2=cc+d[1], second=null;
+      while(_inb(r2,c2)){ if(board[r2][c2]){ second=board[r2][c2]; break; } r2+=d[0]; c2+=d[1]; }
+      if(!second || second.color!==first.color) continue;
+      const v1=_TV[first.type], v2=_TV[second.type];
+      if(second.type==='k' || v2>v1) pin=true;
+      else if(v1>v2) skewer=true;
+    }
+  }
+  return {pin, skewer};
+}
+// ¿La jugada descubre un ataque de otra pieza propia (torre/alfil/dama) contra una pieza rival?
+function _isDiscovered(board, mv, myColor){
+  const [fr,fc] = _sqRC(mv.from), [tr,tc] = _sqRC(mv.to);
+  for(let r=0;r<8;r++) for(let c=0;c<8;c++){
+    const p = board[r][c];
+    if(!p || p.color!==myColor || (r===fr && c===fc)) continue;
+    for(const d of _sliderDirs(p.type)){
+      let rr=r+d[0], cc=c+d[1];
+      while(_inb(rr,cc) && !board[rr][cc]){ rr+=d[0]; cc+=d[1]; }
+      if(!_inb(rr,cc) || rr!==fr || cc!==fc) continue;       // la primera pieza en la línea tiene que ser la que se mueve
+      let r2=rr+d[0], c2=cc+d[1];
+      while(_inb(r2,c2) && !board[r2][c2]){ r2+=d[0]; c2+=d[1]; }
+      if(!_inb(r2,c2)) continue;
+      const t = board[r2][c2];
+      if(!t || t.color===myColor) continue;
+      // si la pieza se queda dentro de la misma línea, sigue tapando: no es descubierto
+      const dr=tr-r, dc=tc-c;
+      const onLine = (d[0]===0 ? dr===0 : (dr % d[0]===0 && dr/d[0]>0)) && (d[1]===0 ? dc===0 : (dc % d[1]===0 && dc/d[1]>0)) && (d[0]===0||d[1]===0 || dr/d[0]===dc/d[1]);
+      if(onLine) continue;
+      return true;
+    }
+  }
+  return false;
+}
+// Piezas rivales atacadas por la pieza que está en (r,c)
+function _attackedEnemies(board, r, c){
+  const p = board[r][c]; if(!p) return [];
+  const out = [];
+  const add = (rr,cc)=>{ if(_inb(rr,cc) && board[rr][cc] && board[rr][cc].color!==p.color) out.push(board[rr][cc]); };
+  if(p.type==='n'){ [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]].forEach(o=>add(r+o[0],c+o[1])); }
+  else if(p.type==='k'){ _DIR_R.concat(_DIR_B).forEach(o=>add(r+o[0],c+o[1])); }
+  else if(p.type==='p'){ const f = p.color==='w' ? -1 : 1; add(r+f,c-1); add(r+f,c+1); }
+  else {
+    for(const d of _sliderDirs(p.type)){
+      let rr=r+d[0], cc=c+d[1];
+      while(_inb(rr,cc)){ if(board[rr][cc]){ add(rr,cc); break; } rr+=d[0]; cc+=d[1]; }
+    }
+  }
+  return out;
+}
+
+const _TACTIC_CATS = ['Horquillas','Clavadas','Enfilada','Ataque descubierto','Piezas colgadas','Pieza atrapada','Desviación','Atracción'];
+function _analyzeTactic(ex){
+  const issues = [];
+  const game = new Chess();
+  if(!game.load(ex.fen)) return {fatal:true, issues:['El FEN guardado no es válido.']};
+  const moves = (ex.solution||'').toLowerCase().trim().split(/\s+/).filter(s=>s.length>=4);
+  if(!moves.length) return {fatal:true, issues:['No tiene jugadas de solución guardadas.']};
+  const me = game.turn();
+  let net = 0, foundPin=false, foundSkewer=false, foundDisc=false, foundFork=false, foundCapture=false;
+  const note = (b)=>{ const t=_lineTactics(b); if(t.pin) foundPin=true; if(t.skewer) foundSkewer=true; };
+  note(game.board());
+  for(let i=0;i<moves.length;i++){
+    const mv = moves[i];
+    const isMine = (i%2===0);
+    const boardBefore = game.board();
+    const res = game.move({from:mv.slice(0,2), to:mv.slice(2,4), promotion:mv.length>4?mv[4]:'q'});
+    if(!res) return {fatal:true, issues:[`Jugada ilegal en el paso ${i+1} ("${mv}").`]};
+    if(res.captured){ const v=_TV[res.captured]||0; net += isMine ? v : -v; if(isMine) foundCapture=true; }
+    if(isMine){
+      if(_isDiscovered(boardBefore, res, me)) foundDisc = true;
+      const [r,c] = _sqRC(res.to);
+      const targets = _attackedEnemies(game.board(), r, c).filter(t=>t.type==='k' || _TV[t.type]>=3);
+      if(targets.length>=2) foundFork = true;
+    }
+    note(game.board());
+  }
+  const ended = game.in_checkmate();
+  if(!ended && net<=0) issues.push('No da mate ni gana material en la secuencia guardada (puede que gane por posición, revisalo).');
+  const cat = ex.category||'';
+  if(cat==='Clavadas' && !foundPin) issues.push('No se detecta ninguna clavada en la secuencia.');
+  if(cat==='Enfilada' && !foundSkewer) issues.push('No se detecta ninguna enfilada en la secuencia.');
+  if(cat==='Ataque descubierto' && !foundDisc) issues.push('No se detecta ningún ataque descubierto.');
+  if(cat==='Horquillas' && !foundFork) issues.push('No se detecta ninguna horquilla (una pieza atacando dos a la vez).');
+  if(cat==='Piezas colgadas' && !foundCapture) issues.push('El alumno no captura ninguna pieza en la solución.');
+  return {fatal:false, issues};
+}
+async function verifyTacticExercises(){
+  const btn = document.getElementById('verify-tactics-btn');
+  const resultsEl = document.getElementById('tactics-results');
+  if(!resultsEl) return;
+  if(btn) btn.disabled = true;
+  resultsEl.style.display = 'block';
+  resultsEl.innerHTML = '<div class="loading"><span class="spinner"></span>Verificando tácticas...</div>';
+  const exercises = (_adminExercises && _adminExercises.length) ? _adminExercises : await dbGetAll('exercises','order=created_at.asc');
+  const numbering = computeStudentFacingNumbers(exercises);
+  const tacticExs = exercises.filter(ex => _TACTIC_CATS.includes(ex.category));
+  const problems = [];
+  for(let i=0;i<tacticExs.length;i++){
+    const ex = tacticExs[i];
+    let r;
+    try{ r = _analyzeTactic(ex); }catch(e){ r = {fatal:true, issues:['No se pudo analizar este ejercicio.']}; }
+    if(r.issues.length) problems.push({ex, ...r});
+    if(i%10===9){ await new Promise(res=>setTimeout(res,0)); }
+  }
+  if(btn) btn.disabled = false;
+  if(!tacticExs.length){
+    resultsEl.innerHTML = '<div style="border:1px solid var(--border);border-radius:6px;padding:0.8rem 1rem;color:var(--muted);font-size:0.85rem">Todavía no hay ejercicios de táctica cargados.</div>';
+    return;
+  }
+  const noteTxt = '<div style="font-size:0.72rem;color:var(--muted);margin-top:0.6rem">Ojo: "Desviación", "Atracción" y "Pieza atrapada" solo se revisan por jugadas legales y material; esos temas no se pueden comprobar solos. Los avisos de tema son detecciones automáticas aproximadas: mirá el tablero antes de borrar.</div>';
+  if(!problems.length){
+    resultsEl.innerHTML = `<div style="background:rgba(58,200,123,0.1);border:1px solid #3ac87b;border-radius:6px;padding:0.8rem 1rem;color:#7ab88a;font-size:0.85rem">✓ Se revisaron ${tacticExs.length} ejercicios de táctica y no se detectó ningún problema.${noteTxt}</div>`;
+    return;
+  }
+  resultsEl.innerHTML = `<div style="background:rgba(230,80,80,0.08);border:1px solid var(--danger);border-radius:6px;padding:0.8rem 1rem">
+    <div style="color:var(--danger);font-weight:600;font-size:0.85rem;margin-bottom:0.6rem">⚠️ ${problems.length} de ${tacticExs.length} ejercicios de táctica para revisar:</div>
+    ${problems.map(p=>`<div id="tactic-item-${p.ex.id}" style="font-size:0.8rem;margin-bottom:0.5rem;padding-bottom:0.5rem;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:0.5rem">
+      <div><strong>${numbering[p.ex.id]?`#${numbering[p.ex.id].num} — `:''}${_esc(p.ex.category)}</strong> <span style="color:var(--muted)">${p.ex.level?'· '+(LEVEL_LABELS[p.ex.level]||p.ex.level):''}</span><br>
+      ${p.issues.map(t=>`<span style="color:${p.fatal?'var(--danger)':'var(--gold)'}">${p.fatal?'❌':'⚠️'} ${_esc(t)}</span>`).join('<br>')}</div>
+      <button onclick="deleteTacticExercise('${p.ex.id}')" style="background:none;border:1px solid var(--border);border-radius:4px;color:var(--danger);cursor:pointer;font-size:0.78rem;padding:0.25rem 0.5rem;white-space:nowrap">✕ Borrar</button>
+    </div>`).join('')}
+    ${noteTxt}
+  </div>`;
+}
+async function deleteTacticExercise(id){
+  if(!confirm('¿Borrar este ejercicio?')) return;
+  await dbDelete('exercises', id);
+  const item = document.getElementById('tactic-item-'+id);
+  if(item) item.remove();
+  if(_adminExercises && _adminExercises.length){
+    _adminExercises = _adminExercises.filter(e=>String(e.id)!==String(id));
+  }
+  try{ localStorage.removeItem('shahmat_ex_cache'); }catch(e){}
+  renderAdminExercises();
+}
+
 async function addExercise(){
   const title=document.getElementById('ex-title-input').value.trim();
   const desc='Las blancas juegan y dan mate.';
@@ -3028,7 +3224,11 @@ function openEditModal(ex){
   document.getElementById('edit-fen').value=ex.fen||'';
   document.getElementById('edit-sol').value=ex.solution||'';
   document.getElementById('edit-video').value=ex.video_url||'';
-  document.getElementById('edit-category').value=ex.category||'General';
+  { // si la categoría no está en la lista (ej: una personalizada), se agrega para no perderla al guardar
+    const sel=document.getElementById('edit-category'); const cat=ex.category||'General';
+    if(![...sel.options].some(o=>o.value===cat||o.text===cat)){ const o=document.createElement('option'); o.textContent=cat; sel.appendChild(o); }
+    sel.value=cat;
+  }
   document.getElementById('edit-level').value=ex.level||'Intermedio';
   document.getElementById('edit-access').value=ex.access||'free';
   document.getElementById('edit-color').value=ex.player_color||'w';
@@ -3081,6 +3281,7 @@ function animateCards(){
   });
 }
 
+const TACTIC_THEMES = ['fork','pin','skewer','discoveredAttack','hangingPiece','trappedPiece','deflection','attraction'];
 async function importFromLichessWithToken(){
   // Clasifica el nivel del ejercicio segun el rating REAL que trae Lichess.
   // Se usa solo si el profe deja el "Grupo donde ubicarlos" en Automático;
@@ -3098,6 +3299,7 @@ async function importFromLichessWithToken(){
   const level = document.getElementById('lichess-import-level').value;
   const grupoElegido = document.getElementById('lichess-import-group').value; // 'auto' o un grupo fijo
   const qty = parseInt(document.getElementById('lichess-import-qty').value);
+  const minRating = parseInt((document.getElementById('lichess-import-minrating')||{}).value) || 0;
   const access = document.getElementById('lichess-import-access').value;
   const btn = document.getElementById('lichess-import-btn2');
   const status = document.getElementById('lichess-import-status');
@@ -3111,8 +3313,8 @@ async function importFromLichessWithToken(){
   status.style.display='block';
   status.style.color='var(--muted)';
 
-  let imported=0, themeSkips=0, dupSkips=0, noPgn=0, replayFail=0, triggerFail=0, tooShort=0, networkErrors=0, entriesFound=0, responseKeys='';
-  const difficultyMap = {'Principiante':'easier','Intermedio':'normal','Avanzado':'harder'};
+  let imported=0, themeSkips=0, dupSkips=0, noPgn=0, replayFail=0, triggerFail=0, tooShort=0, ratingSkips=0, mixedSkips=0, networkErrors=0, entriesFound=0, responseKeys='';
+  const difficultyMap = {'Principiante':'easier','Intermedio':'normal','Avanzado':'harder','Maximo':'hardest'};
   const difficulty = difficultyMap[level] || 'normal';
   const seenIds = new Set();
 
@@ -3159,8 +3361,16 @@ async function importFromLichessWithToken(){
       if(seenIds.has(puzzle.id)){ dupSkips++; continue; }
       seenIds.add(puzzle.id);
       if(!(puzzle.themes||[]).includes(theme)){ themeSkips++; continue; }
+      // Un puzzle de Lichess puede tener VARIOS temas a la vez (ej: clavada + ataque
+      // descubierto). Para que cada carpeta sea clara, en los temas de táctica solo
+      // se importan los puzzles que tienen ESE tema y ninguno de los otros de la lista.
+      if(TACTIC_THEMES.includes(theme)){
+        const otros = (puzzle.themes||[]).filter(t=>t!==theme && TACTIC_THEMES.includes(t));
+        if(otros.length){ mixedSkips++; continue; }
+      }
       const solutionMoves = puzzle.solution||[];
       if(solutionMoves.length<1){ tooShort++; console.warn('Lichess import: solucion vacia', puzzle); continue; }
+      if(minRating && (puzzle.rating||0) < minRating){ ratingSkips++; continue; }
 
       let tempGame = new Chess();
       let usedPuzzleFen = false;
@@ -3269,7 +3479,7 @@ async function importFromLichessWithToken(){
       const nivelCalculado = grupoElegido === 'auto' ? nivelSegunRating(puzzle.rating) : grupoElegido;
       await dbInsert('exercises',{
         title:categoryName,
-        description:`Puzzle de Lichess. Rating: ${puzzle.rating}.`,
+        description:`Puzzle de Lichess. Rating: ${puzzle.rating}. Temas: ${(puzzle.themes||[]).join(', ')}.`,
         fen, solution, level:nivelCalculado, category:categoryName, access, player_color:playerColor, video_url:null
       });
       existingPositions.add(dedupKey); // para no repetirlo dentro de esta misma tanda
@@ -3287,6 +3497,8 @@ async function importFromLichessWithToken(){
   if(replayFail>0) detalle.push(`${replayFail} error al reproducir PGN`);
   if(triggerFail>0) detalle.push(`${triggerFail} error en jugada del rival`);
   if(tooShort>0) detalle.push(`${tooShort} solución muy corta`);
+  if(ratingSkips>0) detalle.push(`${ratingSkips} con rating menor al mínimo`);
+  if(mixedSkips>0) detalle.push(`${mixedSkips} que mezclan varios temas`);
   if(networkErrors>0) detalle.push(`${networkErrors} error de red/CORS`);
   let diag = '';
   if(entriesFound < qty){ diag = ` [diagnóstico: la respuesta trajo ${entriesFound} puzzle(s), claves: ${responseKeys}]`; }
@@ -6796,6 +7008,16 @@ function formatDuration(totalSeconds){
           <option>Mate con 1 torre</option>
           <option>Mate con 2 alfiles</option>
           <option>Mate con alfil y caballo</option>
+        </optgroup>
+        <optgroup label="Tácticas">
+          <option>Horquillas</option>
+          <option>Clavadas</option>
+          <option>Enfilada</option>
+          <option>Ataque descubierto</option>
+          <option>Piezas colgadas</option>
+          <option>Pieza atrapada</option>
+          <option>Desviación</option>
+          <option>Atracción</option>
         </optgroup>
       </select>
     </div>
