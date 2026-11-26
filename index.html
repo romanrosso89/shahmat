@@ -1036,8 +1036,18 @@ async function getMyProgress(force){
   const uid = String(currentUser.id);
   const fresh = _progressCache && _progressCache.uid===uid && (Date.now()-_progressCache.ts) < 180000;
   if(fresh && !force) return _progressCache.rows;
-  const rows = await dbGetAll('progress', `user_id=eq.${currentUser.id}&order=created_at.asc`);
+  let rows = await dbGetAll('progress', `user_id=eq.${currentUser.id}&order=created_at.asc`);
+  if(!Array.isArray(rows)){
+    // Si la consulta ordenada falla, se reintenta de la forma más simple
+    console.error('Progreso: falló la consulta ordenada', rows);
+    rows = await dbGetAll('progress', `user_id=eq.${currentUser.id}`);
+  }
   if(Array.isArray(rows)){ _progressCache = {uid, rows, ts:Date.now()}; return rows; }
+  console.error('Progreso: no se pudo cargar', rows);
+  if(!window._progressErrShown){
+    window._progressErrShown = true;
+    alert('No se pudo cargar tu progreso (' + (rows && (rows.message||rows.hint||rows.code) || 'sin respuesta') + '). Tus ejercicios resueltos siguen guardados; probá recargar la página.');
+  }
   return (_progressCache && _progressCache.uid===uid) ? _progressCache.rows : [];
 }
 function progressCacheAdd(exerciseId, elapsed){
@@ -5733,6 +5743,28 @@ function resolveDuelRoundByDisconnect(){
   writeDuelRoundResolution(duelRow, idx, winner);
 }
 
+// Explica en palabras por qué se ganó, perdió o empató la ronda
+function duelRoundReason(round, isP1, oppName){
+  const me = isP1 ? 'p1' : 'p2', opp = isP1 ? 'p2' : 'p1';
+  const myAt = round[me+'_at'], oppAt = round[opp+'_at'];
+  const myFailed = !!round[me+'_failed'], oppFailed = !!round[opp+'_failed'];
+  const o = _esc(oppName||'tu rival');
+  if(round.winner==='draw'){
+    if(myAt && oppAt) return 'Los dos encontraron el mate casi al mismo tiempo.';
+    return 'Nadie encontró el mate en esta ronda.';
+  }
+  const iWon = round.winner===me;
+  if(iWon){
+    if(myAt && oppAt) return `¡Fuiste más rápido que ${o}!`;
+    if(oppFailed) return `${o} se equivocó de jugada.`;
+    if(myAt) return `${o} no llegó a tiempo.`;
+    return `${o} se desconectó.`;
+  }
+  if(myAt && oppAt) return `${o} lo hizo más rápido.`;
+  if(myFailed) return `Te equivocaste de jugada y ${o} encontró el mate.`;
+  return `Se te acabó el tiempo y ${o} encontró el mate.`;
+}
+
 function showDuelRoundResult(row, idx){
   stopDuelRoundTimer();
   const round = row.rounds[idx];
@@ -5746,7 +5778,8 @@ function showDuelRoundResult(row, idx){
   const btn = document.getElementById('next-ex-btn');
   if(btn){
     btn.style.display='block'; btn.disabled=false;
-    btn.textContent = isDraw ? '🤝 Empate en esta ronda — Continuar' : myWon ? '🏆 ¡Ganaste la ronda! — Continuar' : '💔 Perdiste la ronda — Continuar';
+    const _main = isDraw ? '🤝 Empate en esta ronda — Continuar' : myWon ? '🏆 ¡Ganaste la ronda! — Continuar' : '💔 Perdiste la ronda — Continuar';
+    btn.innerHTML = `${_main}<div style="font-size:0.78rem;font-weight:400;margin-top:0.25rem;opacity:0.92">${duelRoundReason(round, duelIsP1, oppName)}</div>`;
     btn.style.background = isDraw ? 'var(--surface2)' : myWon ? 'linear-gradient(90deg,#1a5e2e,#2a8e4a)' : 'linear-gradient(90deg,#5e1a1a,#8e2a2a)';
     btn.style.color = isDraw ? 'var(--muted)' : '#fff';
     btn.style.borderColor = isDraw ? 'var(--border)' : (myWon ? '#3ac86c' : '#c83a3a');
